@@ -1,0 +1,539 @@
+--[[
+    Okzi Auto Bounty v1.0  (Luau UI port of okzi-auto-bounty.html)
+    Made by Okzi  |  discord.gg/y6JzMhsfg
+
+    This file is the interface only. It never presses keys or teleports by itself.
+    Everything is handed to YOUR script through these optional globals:
+
+      OkziMain(e)          e = {feature, action, ...}   (start / stop / set / select / activate / return / pvp)
+      OkziBounty()         -> number          OkziHonor() -> number
+      OkziHP()             -> 0-100 (0 = dead). Falls back to your Humanoid health.
+      OkziTarget()         -> target name (string) or nil
+      OkziTargetDist()     -> studs to the target. Falls back to the real distance.
+      OkziTargetHealth()   -> number or {hp=, max=}. Falls back to the target's Humanoid.
+      OkziPvpCount()       -> how many players have PvP on
+      OkziHop(server)      -> called on every server hop
+      OkziCombo(e) / OkziFastAttack() / OkziFruitM1(e)
+      OkziDelete()         -> called when the UI is deleted
+      OkziScriptSource     -> string, re-queued after a hop when Auto execute is on
+      okzi.moves()         -> your selected movesets and delays
+]]
+
+local genv = (getgenv and getgenv()) or _G
+if type(genv.__OkziAutoBounty) == "function" then pcall(genv.__OkziAutoBounty) end
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
+local LP = Players.LocalPlayer
+
+local VERSION = "v1.0"
+local FILE = "OkziAutoBounty.json"
+local alive = true
+local conns = {}
+
+local function conn(signal, fn)
+	local c = signal:Connect(fn)
+	conns[#conns + 1] = c
+	return c
+end
+
+----------------------------------------------------------------------
+-- state + persistence
+----------------------------------------------------------------------
+local EQ = { "Melee", "Fruit", "Sword", "Gun" }
+local KEYS = { "Z", "X", "C", "V", "F" }
+
+local S = {
+	team = "Pirate", autoteam = false, aimbot = false, tween = 225, fly = 50,
+	main = {}, bopt = { pvp = false, low = false, safe = false, hold = true },
+	combo = false, fruitm1 = false, fa = { on = false, delay = 0.5 }, moves = {},
+	region = "Random", autohop = false, esp = {}, boost = false, autosave = true,
+	autoexec = false, theme = "emerald", accent = nil, font = "Gotham",
+	total = 0, hudcol = false,
+}
+for _, q in ipairs(EQ) do
+	S.moves[q] = {}
+	for _, k in ipairs(KEYS) do S.moves[q][k] = { on = false, d = 0.5 } end
+end
+
+local function merge(dst, src)
+	if type(src) ~= "table" then return end
+	for k, v in pairs(src) do
+		if type(v) == "table" and type(dst[k]) == "table" then
+			merge(dst[k], v)
+		elseif type(v) == type(dst[k]) or dst[k] == nil then
+			dst[k] = v
+		end
+	end
+end
+
+pcall(function()
+	if isfile and readfile and isfile(FILE) then
+		merge(S, HttpService:JSONDecode(readfile(FILE)))
+	end
+end)
+
+local saveToken = 0
+local function saveNow()
+	if not writefile then return end
+	pcall(function() writefile(FILE, HttpService:JSONEncode(S)) end)
+end
+local function save()
+	if not S.autosave then return end
+	saveToken += 1
+	local t = saveToken
+	task.delay(0.6, function() if t == saveToken then saveNow() end end)
+end
+
+----------------------------------------------------------------------
+-- log, hooks
+----------------------------------------------------------------------
+local logLines, logLabel = {}, nil
+local function log(t)
+	table.insert(logLines, 1, os.date("%H:%M:%S") .. "  " .. t)
+	while #logLines > 8 do table.remove(logLines) end
+	if logLabel then logLabel.Text = table.concat(logLines, "\n") end
+end
+
+local function emit(feature, action, extra)
+	local e = { feature = feature, action = action }
+	if extra then for k, v in pairs(extra) do e[k] = v end end
+	local f = genv.OkziMain
+	if type(f) == "function" then
+		local ok, err = pcall(f, e)
+		if not ok then log("OkziMain error: " .. tostring(err)) end
+	end
+end
+
+local function hook(name, ...)
+	local f = genv[name]
+	if type(f) == "function" then
+		local ok, v = pcall(f, ...)
+		if ok then return v end
+	end
+	return nil
+end
+
+local function tonum(v)
+	if type(v) == "string" then v = tonumber(v) end
+	if type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge then return v end
+	return nil
+end
+
+local function fmt(n)
+	n = math.floor(n)
+	local out = tostring(math.abs(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return (n < 0 and "-" or "") .. out
+end
+
+local function getMoves()
+	local o = {}
+	for _, q in ipairs(EQ) do
+		local list = {}
+		for _, k in ipairs(KEYS) do
+			local m = S.moves[q][k]
+			if m.on then list[#list + 1] = { key = k, delay = m.d } end
+		end
+		o[q] = { moves = list }
+	end
+	return o
+end
+genv.okzi = genv.okzi or {}
+genv.okzi.moves = getMoves
+
+----------------------------------------------------------------------
+-- theme
+----------------------------------------------------------------------
+local TH = {
+	emerald = { "Emerald Green", "#020a06", "#e8fff3", "#10b981" },
+	dark = { "Dark", "#0a0a0a", "#f2f2f2", "#e5e5e5" },
+	midnight = { "Midnight", "#050816", "#e6e9ff", "#6366f1" },
+	crimson = { "Crimson", "#0d0305", "#ffe9ec", "#dc143c" },
+}
+local TH_ORDER = { "emerald", "dark", "midnight", "crimson" }
+local ACCENTS = { "#10b981", "#22d3ee", "#6366f1", "#a855f7", "#dc143c", "#ffffff" }
+
+local C = {}
+local bound, onTheme = {}, {}
+
+local function recompute()
+	local t = TH[S.theme] or TH.emerald
+	local bg, tx = Color3.fromHex(t[2]), Color3.fromHex(t[3])
+	local ac = Color3.fromHex(S.accent or t[4])
+	C.bg, C.text, C.accent = bg, tx, ac
+	C.card = bg:Lerp(tx, 0.06)
+	C.line = bg:Lerp(tx, 0.16)
+	C.off = bg:Lerp(tx, 0.24)
+	C.muted = tx:Lerp(bg, 0.45)
+end
+recompute()
+
+local function bind(inst, prop, role)
+	bound[#bound + 1] = { inst, prop, role }
+	inst[prop] = C[role]
+end
+
+local function restyle()
+	recompute()
+	for i = #bound, 1, -1 do
+		local b = bound[i]
+		if b[1] and b[1].Parent then b[1][b[2]] = C[b[3]] else table.remove(bound, i) end
+	end
+	for _, fn in ipairs(onTheme) do pcall(fn) end
+end
+
+local function hpColor(pc)
+	return Color3.fromHSV(math.clamp(pc, 0, 100) / 100 * 0.333, 0.72, 0.85)
+end
+
+----------------------------------------------------------------------
+-- ui toolkit
+----------------------------------------------------------------------
+local function new(class, props, parent)
+	local i = Instance.new(class)
+	for k, v in pairs(props) do i[k] = v end
+	if parent then i.Parent = parent end
+	return i
+end
+
+local function corner(p, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, p) end
+local function pad(p, n)
+	return new("UIPadding", { PaddingTop = UDim.new(0, n), PaddingBottom = UDim.new(0, n),
+		PaddingLeft = UDim.new(0, n), PaddingRight = UDim.new(0, n) }, p)
+end
+local function list(p, gap)
+	return new("UIListLayout", { Padding = UDim.new(0, gap or 0), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+end
+local function stroke(p, role, th)
+	local s = new("UIStroke", { Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, p)
+	bind(s, "Color", role or "line")
+	return s
+end
+
+local function label(parent, text, size, role, bold)
+	local l = new("TextLabel", {
+		BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		Text = text, TextSize = size or 13, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+		Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham, RichText = false,
+	}, parent)
+	bind(l, "TextColor3", role or "text")
+	return l
+end
+
+local function card(parent, title)
+	local f = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BorderSizePixel = 0 }, parent)
+	bind(f, "BackgroundColor3", "card")
+	corner(f, 10); stroke(f, "line"); pad(f, 10); list(f, 8)
+	if title then label(f, string.upper(title), 11, "muted", true) end
+	return f
+end
+
+local function tweenTo(inst, t, props, style, dir)
+	if S.boost then
+		for k, v in pairs(props) do inst[k] = v end
+		return
+	end
+	TweenService:Create(inst, TweenInfo.new(t, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out), props):Play()
+end
+
+local function toggle(parent, name, sub, get, set)
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, parent)
+	local left = new("Frame", { Size = UDim2.new(1, -52, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, row)
+	list(left, 2)
+	label(left, name, 14, "text", true)
+	if sub then label(left, sub, 11, "muted") end
+	local sw = new("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.fromOffset(40, 22),
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0 }, row)
+	corner(sw, 11)
+	local knob = new("Frame", { Size = UDim2.fromOffset(16, 16), BorderSizePixel = 0, BackgroundColor3 = Color3.new(1, 1, 1) }, sw)
+	corner(knob, 8)
+	local function paint(anim)
+		local on = get()
+		local pos = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
+		local col = on and C.accent or C.off
+		if anim then
+			tweenTo(sw, 0.15, { BackgroundColor3 = col }); tweenTo(knob, 0.15, { Position = pos })
+		else
+			sw.BackgroundColor3 = col; knob.Position = pos
+		end
+	end
+	paint(false)
+	onTheme[#onTheme + 1] = function() paint(false) end
+	conn(sw.MouseButton1Click, function() set(not get()); paint(true) end)
+	return { paint = paint }
+end
+
+local function button(parent, text, fn, ghost)
+	local b = new("TextButton", { Text = text, Size = UDim2.new(1, 0, 0, 34), BorderSizePixel = 0, AutoButtonColor = true,
+		Font = Enum.Font.GothamBold, TextSize = 13 }, parent)
+	corner(b, 8)
+	if ghost then
+		bind(b, "BackgroundColor3", "line"); bind(b, "TextColor3", "text")
+	else
+		bind(b, "BackgroundColor3", "accent"); bind(b, "TextColor3", "bg")
+	end
+	conn(b.MouseButton1Click, fn)
+	return b
+end
+
+local function chips(parent, items, isSel, pick)
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, parent)
+	local l = list(row, 6)
+	l.FillDirection = Enum.FillDirection.Horizontal
+	l.Wraps = true
+	local btns = {}
+	local function paint()
+		for id, b in pairs(btns) do
+			local on = isSel(id)
+			b.BackgroundColor3 = on and C.accent or C.line
+			b.TextColor3 = on and C.bg or C.text
+		end
+	end
+	for i, it in ipairs(items) do
+		local b = new("TextButton", { Text = it.label, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 30),
+			BorderSizePixel = 0, Font = Enum.Font.GothamBold, TextSize = 12, LayoutOrder = i }, row)
+		corner(b, 8)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, b)
+		btns[it.id] = b
+		conn(b.MouseButton1Click, function() pick(it.id); paint() end)
+	end
+	paint()
+	onTheme[#onTheme + 1] = paint
+	return paint
+end
+
+local function slider(parent, name, min, max, step, get, set, fmt, done)
+	local box = new("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1 }, parent)
+	local nm = label(box, name, 13, "text", false)
+	nm.AutomaticSize = Enum.AutomaticSize.None; nm.Size = UDim2.new(0.6, 0, 0, 16)
+	local val = label(box, "", 13, "accent", true)
+	val.AutomaticSize = Enum.AutomaticSize.None; val.Size = UDim2.new(0.4, 0, 0, 16)
+	val.Position = UDim2.new(0.6, 0, 0, 0); val.TextXAlignment = Enum.TextXAlignment.Right
+	local track = new("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 8),
+		Position = UDim2.new(0, 0, 0, 26), BorderSizePixel = 0 }, box)
+	corner(track, 4); bind(track, "BackgroundColor3", "line")
+	local fill = new("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0 }, track)
+	corner(fill, 4); bind(fill, "BackgroundColor3", "accent")
+	local function show()
+		local v = get()
+		fill.Size = UDim2.fromScale(math.clamp((v - min) / (max - min), 0, 1), 1)
+		val.Text = fmt(v)
+	end
+	show()
+	local dragging = false
+	local function setFrom(x)
+		local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		local v = min + rel * (max - min)
+		v = math.clamp(math.floor(v / step + 0.5) * step, min, max)
+		v = tonumber(string.format("%.2f", v))
+		set(v); show(); save()
+	end
+	local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+	conn(track.InputBegan, function(i) if isPress(i) then dragging = true; setFrom(i.Position.X) end end)
+	conn(UIS.InputChanged, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			setFrom(i.Position.X)
+		end
+	end)
+	conn(UIS.InputEnded, function(i) if dragging and isPress(i) then dragging = false; if done then done() end end end)
+	return show
+end
+
+local function dragWindow(handle, target)
+	local dragging, startPos, orig = false, nil, nil
+	local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+	conn(handle.InputBegan, function(i)
+		if isPress(i) then dragging = true; startPos = i.Position; orig = target.Position end
+	end)
+	conn(UIS.InputChanged, function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startPos
+			target.Position = UDim2.new(orig.X.Scale, orig.X.Offset + d.X, orig.Y.Scale, orig.Y.Offset + d.Y)
+		end
+	end)
+	conn(UIS.InputEnded, function(i) if isPress(i) then dragging = false end end)
+end
+
+----------------------------------------------------------------------
+-- live data: players, target, stats
+----------------------------------------------------------------------
+local PD = {}
+local function refreshPlayers()
+	local me = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	local out = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP then
+			local ch = p.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			local d = (me and hrp) and (hrp.Position - me.Position) or nil
+			out[#out + 1] = {
+				name = p.Name, hp = hum and hum.Health or nil, mx = hum and hum.MaxHealth or nil,
+				dist = d and d.Magnitude or nil, dx = d and d.X or nil, dz = d and d.Z or nil,
+			}
+		end
+	end
+	table.sort(out, function(a, b) return (a.dist or 1e9) < (b.dist or 1e9) end)
+	PD = out
+end
+
+local function tgtInfo()
+	local name = hook("OkziTarget")
+	if type(name) ~= "string" or name == "" then name = nil end
+	local d = tonum(hook("OkziTargetDist"))
+	local h = hook("OkziTargetHealth")
+	local hp, mx
+	if type(h) == "table" then
+		hp = tonum(h.hp or h.health or h[1]); mx = tonum(h.max or h.maxHealth or h[2])
+	else
+		hp = tonum(h)
+	end
+	if name and (d == nil or hp == nil) then
+		for _, p in ipairs(PD) do
+			if p.name == name then
+				if d == nil then d = p.dist end
+				if hp == nil then hp = p.hp; mx = mx or p.mx end
+				break
+			end
+		end
+	end
+	if hp then hp = math.max(0, hp) end
+	if d then d = math.max(0, d) end
+	local pc = (hp and mx and mx > 0) and math.min(100, hp / mx * 100) or nil
+	return {
+		name = name, pc = pc,
+		dtxt = d and (math.floor(d + 0.5) .. " studs") or nil,
+		htxt = hp and ((mx and mx > 0) and (math.floor(hp + 0.5) .. "/" .. math.floor(mx + 0.5)) or (math.floor(hp + 0.5) .. " HP")) or nil,
+	}
+end
+
+local function myHealthPct()
+	local v = tonum(hook("OkziHP"))
+	if v then return math.clamp(v, 0, 100) end
+	local ch = LP.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if hum and hum.MaxHealth > 0 then return math.clamp(hum.Health / hum.MaxHealth * 100, 0, 100) end
+	return nil
+end
+
+local frames, fps = 0, 0
+conn(RunService.Heartbeat, function() frames += 1 end)
+
+local function getPing()
+	local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+	if ok and type(v) == "number" then return math.floor(v + 0.5) end
+	return nil
+end
+
+----------------------------------------------------------------------
+-- features
+----------------------------------------------------------------------
+local MAIN = {
+	buso = { "Auto Buso", "Turns on Buso Haki as soon as you load in." },
+	observation = { "Auto Observation", "Ken Haki. Dodges attacks and movesets automatically." },
+	v3 = { "Auto V3", "Turns on V3 when it's available." },
+	v4 = { "Auto V4", "Turns on V4 once the V4 bar is full." },
+	instantkill = { "Instant Kill", "Needs Auto Bypass TP on. Your script handles the teleport and the kill." },
+	bypass = { "Auto Bypass TP", "Teleports to the island and uses Gravity F." },
+	soru = { "Auto Soru", "Flash step." },
+	bounty = { "Auto Bounty", "Detects players and hunts them with your selected movesets (Settings tab)." },
+	flyaway = { "Auto Fly Away", "Flies to the high sky when your HP is low. Comes back down above the selected percent." },
+}
+local MGROUPS = {
+	{ "Defense", { "buso", "observation" } },
+	{ "Transform", { "v3", "v4", "instantkill" } },
+	{ "Movement", { "bypass", "soru" } },
+}
+
+local mainToggles = {}
+local hudRefresh
+
+local function bountyExtra()
+	return {
+		options = { autoPvp = S.bopt.pvp, ignoreLowLevels = S.bopt.low, ignoreSafeZone = S.bopt.safe,
+			autoHold = S.bopt.hold, holdWeapon = "Fruit", team = S.team },
+		moves = getMoves(),
+	}
+end
+
+local function setFeature(id, on)
+	on = on and true or false
+	S.main[id] = on
+	emit(id, on and "start" or "stop", (on and id == "bounty") and bountyExtra() or nil)
+	log(MAIN[id][1] .. (on and " enabled" or " disabled"))
+	if mainToggles[id] then mainToggles[id].paint(false) end
+	if hudRefresh then hudRefresh() end
+	save()
+end
+
+-- fly away + respawn pvp
+local flying, wasDead = false, false
+task.spawn(function()
+	while alive do
+		task.wait(0.5)
+		if S.main.bounty or S.main.flyaway then
+			local hp = myHealthPct()
+			if hp then
+				local dead = hp <= 0
+				if S.main.bounty and wasDead and not dead and S.bopt.pvp then
+					emit("bounty", "pvp"); log("Auto bounty: PVP enabled after respawn")
+				end
+				if dead and not wasDead then log("You died") end
+				wasDead = dead
+				if S.main.flyaway then
+					if dead then
+						flying = false
+					elseif not flying and hp < S.fly then
+						flying = true; emit("flyaway", "activate", { hp = hp, threshold = S.fly })
+						log("Fly away: HP " .. math.floor(hp) .. "% is under " .. S.fly .. "%")
+					elseif flying and hp > S.fly then
+						flying = false; emit("flyaway", "return", { hp = hp, threshold = S.fly })
+						log("Fly away: HP " .. math.floor(hp) .. "%, coming back down")
+					end
+				end
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		task.wait(2)
+		if S.main.soru then emit("soru", "activate") end
+	end
+end)
+
+-- fast attack / fruit M1 loops call your hooks
+task.spawn(function()
+	local acc = 0
+	while alive do
+		local dt = task.wait(0.06)
+		acc += dt
+		if S.fruitm1 then hook("OkziFruitM1", { fruit = true }) end
+		if S.fa.on and acc >= S.fa.delay then acc = 0; hook("OkziFastAttack") end
+	end
+end)
+
+----------------------------------------------------------------------
+-- gui shell
+----------------------------------------------------------------------
+local gui = new("ScreenGui", { Name = "OkziAutoBounty", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
+do
+	local parent
+	if gethui then local ok, h = pcall(gethui); if ok then parent = h end end
+	if not parent then local ok, cg = pcall(function() return game:GetService("CoreGui") end); if ok then parent = cg end end
+	local ok = pcall(function() gui.Parent = parent or LP:WaitForChild("PlayerGui") end)
+	if not ok then gui.Parent = LP:WaitForChild("PlayerGui") end
+end
+
+local win = new("Frame", { Name = "Window", Size = UDim2.fromOffset(360, 500), AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 0), BorderSizePixel = 0, ClipsDescendants = true }, gui)
+bind(win, "BackgroundColor3", "bg")
+corner(win, 14); stroke(win, "line", 1.5)
+
+local hdr = new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1 }, win)
+local
